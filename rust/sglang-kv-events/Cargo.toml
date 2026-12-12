@@ -26,14 +26,10 @@ python = ["dep:pyo3", "dep:tracing-subscriber"]
 
 [dependencies]
 bytes = { workspace = true }
+# Pure Rust ZMQ with per-subscriber queues; needs no C toolchain or libzmq.
+omq-tokio = "0.42.4"
 pyo3 = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, optional = true }
-# Pure Rust, so the extension needs no C toolchain or libzmq.
-zeromq = { version = "0.7", default-features = false, features = [
-    "tokio-runtime",
-    "tcp-transport",
-    "ipc-transport",
-] }

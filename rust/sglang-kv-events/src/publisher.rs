@@ -6,27 +6,31 @@
 //! payload]` for every retained batch from `start_seq` on, then
 //! `[identity, "", "", END_SEQ, ""]`.
 
-use std::collections::VecDeque;
-use std::path::Path;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use bytes::Bytes;
+use omq_tokio::options::MAX_QUEUE_CAPACITY;
+use omq_tokio::{Message, Options, Socket, SocketType, TrySendError};
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use zeromq::{PubSocket, RouterSocket, Socket, SocketRecv, SocketSend, ZmqMessage};
+use tokio::task::{AbortHandle, JoinSet};
 
 /// The sequence frame of the message that ends a replay: -1 as i64 BE.
 pub const END_SEQ: [u8; 8] = [0xff; 8];
 
 // Same as ZmqEventPublisher.SHUTDOWN_TIMEOUT.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
-// Same as ZmqEventPublisher.MAX_PENDING_REPLAYS and REPLAY_SEND_BUDGET.
+// Same as ZmqEventPublisher.MAX_PENDING_REPLAYS, REPLAY_SEND_BUDGET and
+// REPLAY_IDLE_TIMEOUT.
 const MAX_PENDING_REPLAYS: usize = 16;
 const REPLAY_SEND_BUDGET: usize = 256;
-// Arbitrary. zeromq has no per-peer high-water mark or nonblocking send, so a
-// peer that holds up one send this long is dropped instead.
-const SEND_TIMEOUT: Duration = Duration::from_secs(1);
+const REPLAY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+// How long closing the PUB socket may spend handing queued batches to the
+// subscribers. Under SHUTDOWN_TIMEOUT, so that a subscriber that stopped
+// reading cannot push shutdown into the abort.
+const LIVE_LINGER: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 pub struct PublisherConfig {
@@ -38,7 +42,8 @@ pub struct PublisherConfig {
     pub buffer_steps: usize,
     /// Batches queued between `publish` and the publisher thread; 0 for no limit.
     pub max_queue_size: usize,
-    /// Batches queued for the PUB socket, shared by all subscribers; 0 for no limit.
+    /// Batches queued for each subscriber, as ZMQ_SNDHWM; a subscriber this far
+    /// behind misses live batches until it catches up. 0 for no limit.
     pub hwm: usize,
 }
 
@@ -46,20 +51,34 @@ pub struct PublisherConfig {
 pub enum PublisherError {
     #[error("unsupported KV event endpoint {0:?}: expected tcp://host:port or ipc://path")]
     UnsupportedEndpoint(String),
-    #[error("cannot bind KV event socket {endpoint}: {reason}")]
-    Bind { endpoint: String, reason: String },
+    #[error("cannot bind KV event socket {endpoint}: {source}")]
+    Bind {
+        endpoint: String,
+        #[source]
+        source: omq_tokio::Error,
+    },
     #[error("cannot start the KV event publisher thread: {0}")]
     Thread(#[from] std::io::Error),
     #[error("Publisher is closed")]
     Closed,
 }
 
-/// 0 means no limit, as for `queue.Queue(maxsize=0)` and ZMQ_SNDHWM.
+/// 0 means no limit, as for `queue.Queue(maxsize=0)`.
 fn queue_capacity(limit: usize) -> usize {
     match limit {
         0 => Semaphore::MAX_PERMITS,
         limit => limit.min(Semaphore::MAX_PERMITS),
     }
+}
+
+/// 0 means no limit, as for ZMQ_SNDHWM. OMQ bounds every queue at
+/// `MAX_QUEUE_CAPACITY` messages.
+fn send_hwm(limit: usize) -> u32 {
+    let messages = match limit {
+        0 => MAX_QUEUE_CAPACITY,
+        limit => limit.min(MAX_QUEUE_CAPACITY),
+    };
+    u32::try_from(messages).unwrap_or(u32::MAX)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -95,6 +114,7 @@ impl Publisher {
         let thread = std::thread::Builder::new()
             .name("kv-events-pub".to_string())
             .spawn(move || {
+                // The sockets do their IO on this runtime: no other threads.
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build();
@@ -204,49 +224,38 @@ impl Ring {
     }
 }
 
-/// Removes the bound ipc socket files however `run` ends. zeromq only does so
-/// from its accept task, which an early return or an abort never polls again.
-#[derive(Default)]
-struct IpcFiles(Vec<String>);
-
-impl Drop for IpcFiles {
-    fn drop(&mut self) {
-        for path in &self.0 {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
 async fn run(
     config: PublisherConfig,
     mut batches: mpsc::Receiver<Bytes>,
     ready: std::sync::mpsc::Sender<Result<Bound, PublisherError>>,
 ) {
-    let mut ipc_files = IpcFiles::default();
-    let mut pub_socket = PubSocket::new();
-    let pub_endpoint = match bind(&mut pub_socket, &config.endpoint, &mut ipc_files).await {
-        Ok(endpoint) => endpoint,
+    // Each subscriber gets its own queue of `hwm` batches: one that stops
+    // reading misses batches, the others keep receiving every one.
+    let live_options = Options::default()
+        .send_hwm(send_hwm(config.hwm))
+        .linger(LIVE_LINGER);
+    let (live, pub_endpoint) = match bind(SocketType::Pub, live_options, &config.endpoint).await {
+        Ok(bound) => bound,
         Err(error) => {
             let _ = ready.send(Err(error));
             return;
         }
     };
     let mut router = None;
-    let mut replay_endpoint = None;
     if let Some(endpoint) = &config.replay_endpoint {
-        let mut socket = RouterSocket::new();
-        match bind(&mut socket, endpoint, &mut ipc_files).await {
-            Ok(endpoint) => replay_endpoint = Some(endpoint),
+        // A send to a requester that is gone fails instead of vanishing.
+        let options = Options::default().router_mandatory(true);
+        match bind(SocketType::Router, options, endpoint).await {
+            Ok(bound) => router = Some(bound),
             Err(error) => {
                 let _ = ready.send(Err(error));
                 return;
             }
         }
-        router = Some(socket);
     }
     let _ = ready.send(Ok(Bound {
         pub_endpoint,
-        replay_endpoint,
+        replay_endpoint: router.as_ref().map(|(_, endpoint)| endpoint.clone()),
     }));
 
     let topic = Bytes::from(config.topic.into_bytes());
@@ -254,109 +263,80 @@ async fn run(
         entries: VecDeque::new(),
         capacity: config.buffer_steps,
     }));
-    let (live_tx, live_rx) = mpsc::channel(queue_capacity(config.hwm));
-    let live = tokio::spawn(send_live(pub_socket, live_rx));
-    let replay =
-        router.map(|router| tokio::spawn(serve_replays(router, ring.clone(), topic.clone())));
+    let replays = router.as_ref().map(|(router, _)| {
+        tokio::spawn(serve_replays(router.clone(), ring.clone(), topic.clone()))
+    });
 
     let mut next_seq = 0u64;
     while let Some(payload) = batches.recv().await {
         let seq = next_seq;
         next_seq += 1;
-        let message = frames([
-            topic.clone(),
-            Bytes::copy_from_slice(&seq.to_be_bytes()),
-            payload.clone(),
-        ]);
-        // A full PUB queue drops the live copy, as libzmq does at the high-water
-        // mark; the batch is still retained for replay.
-        let _ = live_tx.try_send(message);
+        let message = Message::multipart([topic.clone(), seq_frame(seq), payload.clone()]);
+        publish_live(&live, message).await;
         lock(&ring).push(seq, payload);
     }
 
-    drop(live_tx);
-    if let Ok(mut pub_socket) = live.await {
-        pub_socket.unbind_all().await;
+    if let Some(replays) = replays {
+        replays.abort();
     }
-    if let Some(replay) = replay {
-        replay.abort();
+    if let Some((router, _)) = router {
+        // No linger: pending replays end without their end marker.
+        let _ = router.close().await;
     }
+    let _ = live.close().await;
 }
 
-fn frames<const N: usize>(frames: [Bytes; N]) -> ZmqMessage {
-    ZmqMessage::try_from(Vec::from(frames)).expect("a message with at least one frame")
+fn seq_frame(seq: u64) -> Bytes {
+    Bytes::copy_from_slice(&seq.to_be_bytes())
 }
 
-async fn send_live(mut socket: PubSocket, mut live: mpsc::Receiver<ZmqMessage>) -> PubSocket {
-    while let Some(message) = live.recv().await {
-        match tokio::time::timeout(SEND_TIMEOUT, socket.send(message)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "KV event publish failed"),
-            // zeromq writes to the subscribers in turn and cannot say which one
-            // stalled, so drop them all: they reconnect, see a sequence gap and
-            // repair it through replay.
-            Err(_stalled) => {
-                tracing::warn!("a KV event subscriber stopped reading; dropping the subscribers");
-                socket.backend().shutdown();
-            }
-        }
-    }
-    socket
-}
-
-/// The batches one requester is owed, cut from the ring when it asked.
-struct Replay {
-    identity: Bytes,
-    batches: VecDeque<SequencedBatch>,
-}
-
-enum ReplayProgress {
-    /// The end marker went out.
-    Done,
-    /// The send budget ran out first.
-    Pending,
-    /// The requester is gone or stopped reading; it gets no end marker.
-    Abandoned,
-}
-
-/// One task owns the whole ROUTER socket. Its receive side removes a peer that
-/// disconnected, and blocks the thread to do so if a send to that peer is
-/// suspended, so a send and a receive must never be polled concurrently.
-async fn serve_replays(mut socket: RouterSocket, ring: Arc<Mutex<Ring>>, topic: Bytes) {
-    let mut pending: VecDeque<Replay> = VecDeque::new();
+/// Hand one live batch to every subscriber. A subscriber whose queue holds
+/// `hwm` batches misses it, as at libzmq's high-water mark; the batch is still
+/// retained for replay. A full lane only means this thread has not written out
+/// the earlier batches yet, so wait for it instead.
+async fn publish_live(socket: &Socket, mut message: Message) {
     loop {
-        if pending.len() < MAX_PENDING_REPLAYS {
-            let message = if pending.is_empty() {
-                Some(socket.recv().await)
-            } else {
-                // Poll once without waiting, so pending replays keep moving.
-                tokio::time::timeout(Duration::ZERO, socket.recv())
-                    .await
-                    .ok()
-            };
-            match message {
-                Some(Ok(message)) => match parse_request(message) {
-                    Some((identity, start_seq)) => pending.push_back(Replay {
-                        identity,
-                        batches: lock(&ring).since(start_seq),
-                    }),
-                    None => tracing::warn!("invalid KV event replay request"),
-                },
-                Some(Err(error)) => {
-                    tracing::warn!(%error, "KV event replay receive failed");
-                    if pending.is_empty() {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                }
-                None => {}
+        match socket.try_send(message) {
+            Ok(()) => return,
+            Err(TrySendError::Full(returned)) => message = returned,
+            Err(error) => {
+                tracing::warn!(%error, "KV event publish failed");
+                return;
             }
         }
-        if let Some(mut replay) = pending.pop_front() {
-            match send_replay(&mut socket, &mut replay, &topic).await {
-                ReplayProgress::Done => {}
-                ReplayProgress::Pending => pending.push_back(replay),
-                ReplayProgress::Abandoned => {
-                    tracing::warn!(identity = ?replay.identity, "abandoning KV event replay");
+        socket.wait_send_ready().await;
+    }
+}
+
+/// Serves each replay on its own task, so a requester that stops reading
+/// holds up only its own replay. At most `MAX_PENDING_REPLAYS` run at once;
+/// further requests wait in the socket. A new request replaces the pending
+/// replay of the same requester, as in the Python publisher.
+async fn serve_replays(router: Socket, ring: Arc<Mutex<Ring>>, topic: Bytes) {
+    let mut replays = JoinSet::new();
+    let mut pending: HashMap<Bytes, AbortHandle> = HashMap::new();
+    loop {
+        tokio::select! {
+            Some(done) = replays.join_next_with_id() => {
+                let id = match done {
+                    Ok((id, ())) => id,
+                    Err(error) => error.id(),
+                };
+                pending.retain(|_, replay| replay.id() != id);
+            }
+            request = router.recv(), if replays.len() < MAX_PENDING_REPLAYS => {
+                // Peers never fail a receive: the socket is closed.
+                let Ok(request) = request else {
+                    return;
+                };
+                let Some((identity, start_seq)) = parse_request(&request) else {
+                    tracing::warn!("invalid KV event replay request");
+                    continue;
+                };
+                let batches = lock(&ring).since(start_seq);
+                let replay = send_replay(router.clone(), identity.clone(), batches, topic.clone());
+                if let Some(replaced) = pending.insert(identity, replays.spawn(replay)) {
+                    replaced.abort();
                 }
             }
         }
@@ -365,111 +345,89 @@ async fn serve_replays(mut socket: RouterSocket, ring: Arc<Mutex<Ring>>, topic: 
 
 /// `(identity, start_seq)` of `[identity, "", start_seq]`. Like the Python
 /// publisher, any length of big-endian start sequence is accepted.
-fn parse_request(message: ZmqMessage) -> Option<(Bytes, u64)> {
-    let frames = message.into_vec();
-    let [identity, _delimiter, start_seq] = frames.as_slice() else {
-        return None;
-    };
+fn parse_request(request: &Message) -> Option<(Bytes, u64)> {
+    let [identity, _delimiter, start_seq] = request.try_as_parts::<3>().ok()?;
     let start_seq = start_seq.iter().try_fold(0u64, |value, byte| {
         value.checked_mul(256).map(|value| value | u64::from(*byte))
     });
     // A start past every u64 sequence number replays nothing.
-    Some((identity.clone(), start_seq.unwrap_or(u64::MAX)))
+    Some((identity, start_seq.unwrap_or(u64::MAX)))
 }
 
-/// Send up to `REPLAY_SEND_BUDGET` messages of `replay`, then its end marker
-/// once every batch is out.
+/// Send `batches` to `identity`, then the end marker. A requester that is
+/// gone, or does not make room for the next message within
+/// `REPLAY_IDLE_TIMEOUT`, gets no end marker.
 async fn send_replay(
-    socket: &mut RouterSocket,
-    replay: &mut Replay,
-    topic: &Bytes,
-) -> ReplayProgress {
-    for _ in 0..REPLAY_SEND_BUDGET {
-        let (message, last) = match replay.batches.front() {
-            Some((seq, payload)) => {
-                let seq = Bytes::copy_from_slice(&seq.to_be_bytes());
-                let message = [
-                    replay.identity.clone(),
-                    Bytes::new(),
-                    topic.clone(),
-                    seq,
-                    payload.clone(),
-                ];
-                (frames(message), false)
-            }
-            None => {
-                let end = Bytes::from_static(&END_SEQ);
-                let message = [
-                    replay.identity.clone(),
-                    Bytes::new(),
-                    Bytes::new(),
-                    end,
-                    Bytes::new(),
-                ];
-                (frames(message), true)
-            }
-        };
-        let sent = tokio::time::timeout(SEND_TIMEOUT, socket.send(message)).await;
-        if !matches!(sent, Ok(Ok(()))) {
-            return ReplayProgress::Abandoned;
+    router: Socket,
+    identity: Bytes,
+    batches: VecDeque<SequencedBatch>,
+    topic: Bytes,
+) {
+    let end = Message::multipart([
+        Bytes::new(),
+        Bytes::new(),
+        Bytes::from_static(&END_SEQ),
+        Bytes::new(),
+    ]);
+    let messages = batches
+        .into_iter()
+        .map(|(seq, payload)| {
+            Message::multipart([Bytes::new(), topic.clone(), seq_frame(seq), payload])
+        })
+        .chain(std::iter::once(end));
+    for (sent, message) in messages.enumerate() {
+        if sent > 0 && sent % REPLAY_SEND_BUDGET == 0 {
+            // Let live batches and the other replays through.
+            tokio::task::yield_now().await;
         }
-        if last {
-            return ReplayProgress::Done;
+        let send = router.send_to(&identity, message);
+        match tokio::time::timeout(REPLAY_IDLE_TIMEOUT, send).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(?identity, %error, "abandoning KV event replay");
+                return;
+            }
+            Err(_stalled) => {
+                tracing::warn!(
+                    ?identity,
+                    "abandoning KV event replay: the requester stopped reading"
+                );
+                return;
+            }
         }
-        replay.batches.pop_front();
     }
-    ReplayProgress::Pending
 }
 
 async fn bind(
-    socket: &mut impl Socket,
+    socket_type: SocketType,
+    options: Options,
     endpoint: &str,
-    ipc_files: &mut IpcFiles,
-) -> Result<String, PublisherError> {
+) -> Result<(Socket, String), PublisherError> {
     let address = bind_address(endpoint)?;
-    if let Some(path) = address.strip_prefix("ipc://") {
-        remove_stale_socket(Path::new(path));
-    }
-    match socket.bind(&address).await {
-        Ok(bound) => {
-            let bound = bound.to_string();
-            if let Some(path) = bound.strip_prefix("ipc://") {
-                ipc_files.0.push(path.to_string());
-            }
-            Ok(bound)
-        }
-        Err(error) => Err(PublisherError::Bind {
-            endpoint: endpoint.to_string(),
-            reason: error.to_string(),
-        }),
-    }
+    let error = |source| PublisherError::Bind {
+        endpoint: endpoint.to_string(),
+        source,
+    };
+    let socket = Socket::try_new(socket_type, options).map_err(error)?;
+    let bound = socket.bind(address.as_str()).await.map_err(error)?;
+    Ok((socket, bound.to_string()))
 }
 
-/// zeromq takes the host literally, so spell out the wildcards libzmq accepts.
+/// OMQ takes an IPv6 host in brackets only; libzmq also takes it bare, as in
+/// `tcp://:::5557`.
 fn bind_address(endpoint: &str) -> Result<String, PublisherError> {
     let unsupported = || PublisherError::UnsupportedEndpoint(endpoint.to_string());
     if let Some(address) = endpoint.strip_prefix("tcp://") {
         let (host, port) = address.rsplit_once(':').ok_or_else(unsupported)?;
-        let host = match host {
-            "*" => "0.0.0.0",
-            "::" => "[::]",
-            host => host,
-        };
-        return Ok(format!("tcp://{host}:{port}"));
+        if host.contains(':') && !host.starts_with('[') {
+            return Ok(format!("tcp://[{host}]:{port}"));
+        }
+        return Ok(endpoint.to_string());
     }
     match endpoint.strip_prefix("ipc://") {
         // An abstract-namespace name has no filesystem path to bind.
         Some(path) if !path.is_empty() && !path.starts_with('@') => Ok(endpoint.to_string()),
         _ => Err(unsupported()),
-    }
-}
-
-/// A socket file left by a previous process would fail the bind, as it does
-/// not for libzmq, which unlinks it first.
-fn remove_stale_socket(path: &Path) {
-    use std::os::unix::fs::FileTypeExt;
-    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket()) {
-        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -483,6 +441,9 @@ mod tests {
         // queue here would block or drop almost every batch of such a config.
         assert_eq!(queue_capacity(0), Semaphore::MAX_PERMITS);
         assert_eq!(queue_capacity(7), 7);
+        assert_eq!(send_hwm(0), u32::try_from(MAX_QUEUE_CAPACITY).unwrap());
+        assert_eq!(send_hwm(7), 7);
+        assert_eq!(send_hwm(usize::MAX), send_hwm(0));
     }
 
     #[test]
@@ -508,22 +469,26 @@ mod tests {
     #[test]
     fn replay_start_is_any_length_big_endian() {
         let request = |start: &[u8]| {
-            let message = frames([
+            let message = Message::multipart([
                 Bytes::from_static(b"id"),
                 Bytes::new(),
                 Bytes::copy_from_slice(start),
             ]);
-            parse_request(message).map(|(_, start)| start)
+            parse_request(&message).map(|(_, start)| start)
         };
         assert_eq!(request(&7u64.to_be_bytes()), Some(7));
         assert_eq!(request(&[1, 0]), Some(256));
         assert_eq!(request(&[1; 9]), Some(u64::MAX));
+        let short = Message::multipart([Bytes::from_static(b"id"), Bytes::new()]);
+        assert_eq!(parse_request(&short), None);
     }
 
     #[test]
-    fn wildcard_hosts_are_spelled_out() {
-        assert_eq!(bind_address("tcp://*:5557").unwrap(), "tcp://0.0.0.0:5557");
+    fn ipv6_hosts_are_bracketed() {
+        assert_eq!(bind_address("tcp://*:5557").unwrap(), "tcp://*:5557");
         assert_eq!(bind_address("tcp://:::5557").unwrap(), "tcp://[::]:5557");
+        assert_eq!(bind_address("tcp://::1:5557").unwrap(), "tcp://[::1]:5557");
+        assert_eq!(bind_address("tcp://[::]:5557").unwrap(), "tcp://[::]:5557");
         assert_eq!(
             bind_address("tcp://127.0.0.1:5557").unwrap(),
             "tcp://127.0.0.1:5557"
