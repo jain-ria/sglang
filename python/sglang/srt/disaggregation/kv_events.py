@@ -812,10 +812,10 @@ class RustZmqEventPublisher(EventPublisher):
     """ZmqEventPublisher with the queue, sockets and replay buffer in Rust.
 
     The wire format, sequence numbers and replay protocol are the same, and
-    ``publish`` waits while the queue is full. The pure-Rust ZeroMQ sockets
-    differ from libzmq: ``hwm`` bounds one queue shared by all subscribers, and
-    a subscriber or replay reader that holds up a send for a second is
-    dropped; a subscriber reconnects and repairs the gap through replay.
+    ``publish`` waits while the queue is full. As with libzmq, ``hwm`` bounds
+    each subscriber's queue: a subscriber that stops reading misses live
+    batches and repairs the gap through replay, while the others keep
+    receiving. A stalled replay reader holds up only its own replay.
     """
 
     def __init__(
